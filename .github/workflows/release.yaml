@@ -1,0 +1,273 @@
+name: Release and Deploy
+
+# Release publicada (tag vAAAA.MM.DD-N) → imagem → commit do digest em k8s/prod
+# → Argo CD → canary 25/50/100 com análise → rollback do override se falhar.
+
+on:
+  release:
+    types:
+      - published
+
+concurrency:
+  group: deploy-production-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+  K8S_NAMESPACE: czrm-mcp-saude
+  ROLLOUT_NAME: czrm-mcp-saude
+  ARGOCD_APP_NAME: czrm-mcp-saude
+  ARGOCD_NAMESPACE: argocd
+  GKE_CLUSTER: application
+  GKE_LOCATION: us-central1
+  ARGO_ROLLOUTS_VERSION: v1.11.0
+
+jobs:
+  # Lint, testes, scans e smoke no commit da tag, antes de qualquer push ou
+  # deploy (o commit do digest feito pelo CI não dispara workflows, então a
+  # ponta da main pode nunca ter passado pelo gate).
+  quality-gate:
+    name: Quality gate
+    uses: ./.github/workflows/pr-quality-gate.yaml
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: write
+
+  build-and-deploy:
+    needs: quality-gate
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 75
+    permissions:
+      contents: write   # commit do digest em k8s/prod
+      packages: write   # push no GHCR
+      id-token: write   # Workload Identity Federation no GCP
+    env:
+      VERSION: ${{ github.event.release.tag_name }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+    steps:
+      # Builda o commit da tag (o app-mcp-server buildava a ponta da main, que
+      # pode ter andado depois da tag).
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          # A main exige PR (ruleset): o push do digest só passa com a deploy key,
+          # que é bypass actor. Sem o secret, o checkout cai no GITHUB_TOKEN e o
+          # push é recusado.
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+
+      - name: Validate release tag
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]+$ ]]; then
+            echo "::error::Tag '$VERSION' fora do padrão vAAAA.MM.DD-N."
+            exit 1
+          fi
+          git fetch --quiet origin "$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"; then
+            echo "::error::A tag $VERSION aponta para um commit fora de $DEFAULT_BRANCH."
+            exit 1
+          fi
+          echo "VERSION_NO_V=${VERSION#v}" >> "$GITHUB_ENV"
+          echo "COMMIT_HASH=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push release image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ env.VERSION }}
+            ${{ env.IMAGE_NAME }}:${{ env.VERSION_NO_V }}
+            ${{ env.IMAGE_NAME }}:latest-release
+
+      - name: Resolve image reference
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          FULL_IMAGE="${IMAGE_NAME}:${VERSION}@${DIGEST}"
+          echo "FULL_IMAGE=$FULL_IMAGE" >> "$GITHUB_ENV"
+          echo "Image: $FULL_IMAGE"
+
+      # A imagem da release é um build novo (base e apt podem ter andado desde
+      # o gate): escaneia o digest exato que vai para produção antes de gravar
+      # o manifesto e tocar no cluster.
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg lsb-release
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+            sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/trivy.gpg
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | \
+            sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+      - name: Scan release image (blocks deploy on HIGH/CRITICAL)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          trivy image --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL \
+            "${IMAGE_NAME}@${DIGEST}"
+
+      - name: Commit resolved image to git
+        env:
+          BRANCH: ${{ env.DEFAULT_BRANCH }}
+          MANIFEST: k8s/prod/resources.yaml
+          IMAGE_COMMENT: Updated by release workflow
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          COMMIT_MESSAGE="chore: update prod image to ${VERSION}" \
+            bash scripts/ci/commit_image.sh
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER_PROD }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT_PROD }}
+
+      - name: Set up gcloud SDK
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+        with:
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Configure kubectl for GKE
+        run: |
+          gcloud container clusters get-credentials "$GKE_CLUSTER" --dns-endpoint \
+            --location="$GKE_LOCATION" \
+            --project "${{ vars.GCP_PROJECT_ID_PROD }}"
+
+      # Credenciais da identidade `czrm-mcp-saude` no Infisical (secrets.dados.rio),
+      # lidas pelo InfisicalSecret de k8s/. Antes do patch no Argo CD: sem elas
+      # o operador não cria o Secret do app e o pod não sobe.
+      - name: Sync Infisical credentials
+        env:
+          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
+          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+        run: bash scripts/ci/sync_infisical_credentials.sh
+
+      - name: Install kubectl Argo Rollouts plugin
+        run: |
+          curl -fsSLo kubectl-argo-rollouts \
+            "https://github.com/argoproj/argo-rollouts/releases/download/${ARGO_ROLLOUTS_VERSION}/kubectl-argo-rollouts-linux-amd64"
+          chmod +x kubectl-argo-rollouts
+          sudo mv kubectl-argo-rollouts /usr/local/bin/kubectl-argo-rollouts
+          kubectl argo rollouts version
+
+      - name: Capture current Argo CD image override
+        run: |
+          CURRENT_IMAGE_OVERRIDE="$(kubectl get application "$ARGOCD_APP_NAME" -n "$ARGOCD_NAMESPACE" -o jsonpath='{.spec.source.kustomize.images[0]}' 2>/dev/null || true)"
+          echo "PREVIOUS_IMAGE_OVERRIDE=$CURRENT_IMAGE_OVERRIDE" >> "$GITHUB_ENV"
+          echo "Current image override: ${CURRENT_IMAGE_OVERRIDE:-<empty>}"
+
+      - name: Update Argo CD Application image override
+        run: |
+          kubectl patch application "$ARGOCD_APP_NAME" -n "$ARGOCD_NAMESPACE" --type=merge \
+            -p="{\"spec\":{\"source\":{\"kustomize\":{\"images\":[\"$FULL_IMAGE\"]}}}}"
+          echo "ARGOCD_IMAGE_PATCHED=true" >> "$GITHUB_ENV"
+
+      - name: Wait for rollout to receive the new image
+        timeout-minutes: 10
+        run: |
+          for _ in $(seq 1 60); do
+            CURRENT_IMAGE=$(kubectl get rollout "$ROLLOUT_NAME" -n "$K8S_NAMESPACE" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+            if [ "$CURRENT_IMAGE" = "$FULL_IMAGE" ]; then
+              echo "Rollout updated with expected image."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Rollout did not receive expected image in time."
+          kubectl get rollout "$ROLLOUT_NAME" -n "$K8S_NAMESPACE" -o yaml || true
+          exit 1
+
+      - name: Monitor canary rollout
+        timeout-minutes: 45
+        run: |
+          while true; do
+            PHASE=$(kubectl get rollout "$ROLLOUT_NAME" -n "$K8S_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+            echo "Rollout phase: $PHASE"
+
+            if [ "$PHASE" = "Healthy" ]; then
+              echo "Canary rollout completed successfully."
+              exit 0
+            fi
+            if [ "$PHASE" = "Degraded" ] || [ "$PHASE" = "Aborted" ]; then
+              echo "Rollout failed with phase: $PHASE"
+              kubectl argo rollouts get rollout "$ROLLOUT_NAME" -n "$K8S_NAMESPACE" || true
+              exit 1
+            fi
+
+            kubectl argo rollouts get rollout "$ROLLOUT_NAME" -n "$K8S_NAMESPACE" || true
+            sleep 30
+          done
+
+      - name: Roll back Argo CD image override after failed rollout
+        if: env.ARGOCD_IMAGE_PATCHED == 'true' && failure()
+        run: |
+          if [ -z "${PREVIOUS_IMAGE_OVERRIDE:-}" ]; then
+            echo "PREVIOUS_IMAGE_OVERRIDE is empty; refusing to patch Argo CD Application."
+            exit 1
+          fi
+          echo "Restoring Argo CD image override to: $PREVIOUS_IMAGE_OVERRIDE"
+          kubectl patch application "$ARGOCD_APP_NAME" -n "$ARGOCD_NAMESPACE" --type=merge \
+            -p="{\"spec\":{\"source\":{\"kustomize\":{\"images\":[\"$PREVIOUS_IMAGE_OVERRIDE\"]}}}}"
+
+      - name: Create deployment summary
+        if: always()
+        run: |
+          PHASE=$(kubectl get rollout "$ROLLOUT_NAME" -n "$K8S_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+          echo "ROLLOUT_PHASE=$PHASE" >> "$GITHUB_ENV"
+          {
+            echo "## Production Release"
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Commit: \`${COMMIT_HASH:-unknown}\`"
+            echo "- Image: \`${FULL_IMAGE:-not-resolved}\`"
+            echo "- Final status: \`$PHASE\`"
+            echo "- Result: \`${{ job.status }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send Discord notification
+        if: always()
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          case "${ROLLOUT_PHASE:-Unknown}" in
+            Healthy)  TITLE="✅ ${ROLLOUT_NAME} ${VERSION} in production"; COLOR="3066993"
+                      DESCRIPTION="Canary completed. The new version serves 100% of traffic." ;;
+            Aborted)  TITLE="🛑 ${ROLLOUT_NAME} ${VERSION} aborted"; COLOR="15105570"
+                      DESCRIPTION="Canary analysis failed. Rolled back to the stable version." ;;
+            Degraded) TITLE="❌ ${ROLLOUT_NAME} ${VERSION} failed"; COLOR="15158332"
+                      DESCRIPTION="Rollout entered a degraded state. Check the logs." ;;
+            *)        TITLE="⚠️ ${ROLLOUT_NAME} ${VERSION} status unknown"; COLOR="16776960"
+                      DESCRIPTION="Rollout status could not be determined." ;;
+          esac
+
+          bash scripts/ci/discord_notify.sh \
+            --title "$TITLE" \
+            --description "$DESCRIPTION" \
+            --color "$COLOR" \
+            --link-field "Version" "$VERSION" "$RELEASE_URL" true \
+            --field "Status" "\`${ROLLOUT_PHASE:-Unknown}\`" true \
+            --field "Commit" "\`${COMMIT_HASH:-unknown}\`" true \
+            --field "Image" "\`${FULL_IMAGE:-not-resolved}\`" false

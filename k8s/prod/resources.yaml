@@ -1,0 +1,206 @@
+# Produção: canary 25% → 50% → 100%, com análise de taxa de sucesso a partir
+# do segundo passo. Se a análise falha, o Argo Rollouts aborta e volta para a
+# versão estável sozinho.
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: czrm-mcp-saude
+spec:
+  # Sem `replicas`: quem escala é o HPA. Fixar um valor aqui brigaria com o
+  # autoscaler a cada sync do Argo CD.
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: czrm-mcp-saude
+  strategy:
+    canary:
+      stableService: czrm-mcp-saude
+      canaryService: czrm-mcp-saude-canary
+      maxSurge: 1
+      maxUnavailable: 0
+      abortScaleDownDelaySeconds: 30
+      analysis:
+        templates:
+          - templateName: czrm-mcp-saude-success-rate
+        startingStep: 2
+        args:
+          - name: service-name
+            value: czrm-mcp-saude-canary
+      steps:
+        - setWeight: 25
+        - pause:
+            duration: 5m
+        - setWeight: 50
+        - pause:
+            duration: 10m
+        - setWeight: 100
+  template:
+    metadata:
+      labels:
+        app: czrm-mcp-saude
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: czrm-mcp-saude
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: czrm-mcp-saude
+      containers:
+        - name: czrm-mcp-saude
+          image: ghcr.io/prefeitura-rio/czrm-mcp-saude:latest-release  # Updated by release workflow
+          ports:
+            - containerPort: 80
+          # Variáveis do Infisical (k8s/prod/infisical.yaml). Sem `optional`: se o
+          # operador não conseguir criar o Secret, o pod não sobe em vez de subir
+          # sem configuração. Valor novo no Infisical só chega ao pod num restart
+          # (`kubectl argo rollouts restart czrm-mcp-saude`).
+          envFrom:
+            - secretRef:
+                name: czrm-mcp-saude-secrets
+          env:
+            - name: MCP_STATELESS_HTTP
+              value: "true"
+          lifecycle:
+            # Dá tempo de o Endpoint parar de mandar tráfego antes do SIGTERM.
+            preStop:
+              exec:
+                command: ["sh", "-c", "sleep 10"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          # Liveness no endpoint trivial: dependência fora do ar não pode
+          # fazer o kubelet reiniciar o pod.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 80
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      terminationGracePeriodSeconds: 30
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: czrm-mcp-saude-hpa
+  labels:
+    app: czrm-mcp-saude
+spec:
+  scaleTargetRef:
+    apiVersion: argoproj.io/v1alpha1
+    kind: Rollout
+    name: czrm-mcp-saude
+  minReplicas: 3
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: czrm-mcp-saude-pdb
+spec:
+  # Com minReplicas 3, permite drenar um pod por vez.
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: czrm-mcp-saude
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: czrm-mcp-saude
+spec:
+  selector:
+    app: czrm-mcp-saude
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+  type: ClusterIP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: czrm-mcp-saude-canary
+spec:
+  selector:
+    app: czrm-mcp-saude
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+  type: ClusterIP
+
+---
+# Mesmo formato do AnalysisTemplate do app-mcp-server (Prometheus + métricas
+# do Istio). Os fallbacks `or vector(1)` / `or vector(0)` fazem a análise
+# passar quando o canary recebe pouco ou nenhum tráfego. Sem sidecar do Istio
+# no namespace, a métrica não existe e a análise passa sempre.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: czrm-mcp-saude-success-rate
+spec:
+  args:
+    - name: service-name
+  metrics:
+    - name: success-rate
+      interval: 1m
+      successCondition: result[0] >= 0.95
+      failureLimit: 5
+      provider:
+        prometheus:
+          address: http://prometheus-server.istio-system.svc.cluster.local:9090
+          query: |
+            (sum(rate(istio_requests_total{destination_service_name=~"{{args.service-name}}",response_code!~"5.."}[2m])) or vector(0)) / (sum(rate(istio_requests_total{destination_service_name=~"{{args.service-name}}"}[2m])) > 0) or vector(1)
+    - name: error-rate
+      interval: 1m
+      successCondition: result[0] <= 0.05
+      failureLimit: 5
+      provider:
+        prometheus:
+          address: http://prometheus-server.istio-system.svc.cluster.local:9090
+          query: |
+            (sum(rate(istio_requests_total{destination_service_name=~"{{args.service-name}}",response_code=~"5.."}[2m])) or vector(0)) / (sum(rate(istio_requests_total{destination_service_name=~"{{args.service-name}}"}[2m])) > 0) or vector(0)

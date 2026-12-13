@@ -1,0 +1,33 @@
+# Segredos do app: o operador do Infisical lê o ambiente `stg` do projeto
+# `czrm-mcp-saude` em secrets.dados.rio e mantém o Secret
+# `czrm-mcp-saude-secrets`, que o Rollout carrega por `envFrom`.
+#
+# `hostAPI` aponta para secrets.dados.rio porque o operador do superapp usa,
+# por padrão, o Infisical do próprio cluster. A autenticação é por Universal
+# Auth com a identidade `czrm-mcp-saude`; as credenciais ficam no Secret
+# `czrm-mcp-saude-infisical`, que o deploy-staging.yaml cria a partir dos
+# secrets do GitHub (scripts/ci/sync_infisical_credentials.sh).
+---
+apiVersion: secrets.infisical.com/v1alpha1
+kind: InfisicalSecret
+metadata:
+  name: czrm-mcp-saude-secrets
+spec:
+  hostAPI: https://secrets.dados.rio/api
+  resyncInterval: 60
+  authentication:
+    universalAuth:
+      credentialsRef:
+        secretName: czrm-mcp-saude-infisical
+        secretNamespace: czrm-mcp-saude
+      secretsScope:
+        projectSlug: czrm-mcp-saude
+        envSlug: stg
+        secretsPath: /
+        recursive: true
+  managedKubeSecretReferences:
+    - secretName: czrm-mcp-saude-secrets
+      secretNamespace: czrm-mcp-saude
+      # Orphan: apagar o InfisicalSecret (ou um prune do Argo CD) não apaga o
+      # Secret de que os pods dependem.
+      creationPolicy: Orphan
