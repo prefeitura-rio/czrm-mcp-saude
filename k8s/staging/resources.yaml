@@ -39,7 +39,7 @@ spec:
               app: czrm-mcp-saude
       containers:
         - name: czrm-mcp-saude
-          image: ghcr.io/prefeitura-rio/czrm-mcp-saude:8e4a6c3002233594671f62d2ebfbf9021f882830@sha256:86016b8f755b29d114b20a6f9b95fd056682906b425cb7894d1b8200db0e881b  # Updated by deploy-staging workflow
+          image: ghcr.io/prefeitura-rio/czrm-mcp-saude:846beca5ea1119b63cecd3ef3ca4a1f8dd3c3889@sha256:50ab92c640f03e6782226559909079ca4faaace6867d44315df063d03a19a95f  # Updated by deploy-staging workflow
           ports:
             - containerPort: 8080
           # Variáveis do Infisical (k8s/staging/infisical.yaml). Sem `optional`: se o
