@@ -1,0 +1,458 @@
+name: PR Quality Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  # Chamado pelo deploy-staging (push na main) e pelo release: o deploy só
+  # começa depois deste gate verde no mesmo commit. Por isso não há `push`
+  # aqui; ele rodaria o gate duas vezes.
+  workflow_call:
+
+concurrency:
+  group: pr-quality-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+env:
+  # Piso de cobertura num lugar só: o gate e o comentário do PR leem daqui.
+  COVERAGE_MINIMUM: "90.0"
+  # Mesma versão do .pre-commit-config.yaml.
+  RUFF_VERSION: "0.17.7"
+  # Fixado: o .deb depende do libxml2 do Ubuntu 24.04.
+  HURL_VERSION: "8.0.1"
+  # Relatórios de teste (JUnit, cobertura, Hurl) ficam todos aqui; é o único
+  # diretório que sobe como artefato. Nunca gravar .env/segredo nele.
+  REPORTS_DIR: reports
+  REPORTS_RETENTION_DAYS: "14"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run hadolint (Dockerfile)
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+      - name: Run Ruff lint
+        run: uvx "ruff@${RUFF_VERSION}" check .
+
+      - name: Run Ruff format check
+        run: uvx "ruff@${RUFF_VERSION}" format --check .
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg lsb-release
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+            sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/trivy.gpg
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | \
+            sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+      - name: Run Trivy filesystem scan (SARIF)
+        # `--exit-code 1`: sem ele o Trivy sai com 0 mesmo com achado CRITICAL.
+        # Scanners padrão (vuln, secret); `--ignore-unfixed` só vale para vuln.
+        run: |
+          trivy fs --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL \
+            --format sarif --output trivy-fs.sarif .
+
+      - name: Upload Trivy FS SARIF
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+  test:
+    name: Tests + Coverage Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    outputs:
+      coverage: ${{ steps.coverage.outputs.coverage }}
+      baseline: ${{ steps.coverage.outputs.baseline }}
+      delta: ${{ steps.coverage.outputs.delta }}
+      minimum: ${{ steps.coverage.outputs.minimum }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version-file: .python-version
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups
+
+      - name: Run tests with coverage
+        id: pytest
+        run: |
+          uv run --frozen pytest \
+            --junitxml="${REPORTS_DIR}/pytest/junit.xml" \
+            --cov \
+            --cov-report=term-missing \
+            --cov-report="xml:${REPORTS_DIR}/pytest/coverage.xml" \
+            --cov-report="html:${REPORTS_DIR}/pytest/htmlcov"
+
+      # Só contagens e nomes dos testes: mensagem/stdout de falha ficam no
+      # artefato, não no resumo (LGPD).
+      - name: Write test summary
+        if: ${{ !cancelled() && steps.pytest.outcome != 'skipped' }}
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          junit = Path(os.environ["REPORTS_DIR"]) / "pytest" / "junit.xml"
+          lines = ["## Testes (pytest)", ""]
+
+          if not junit.is_file():
+              lines.append("Relatório JUnit não foi gerado nesta execução.")
+          else:
+              root = ET.parse(junit).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              total = sum(int(s.get("tests", 0)) for s in suites)
+              failures = sum(int(s.get("failures", 0)) for s in suites)
+              errors = sum(int(s.get("errors", 0)) for s in suites)
+              skipped = sum(int(s.get("skipped", 0)) for s in suites)
+              duration = sum(float(s.get("time", 0)) for s in suites)
+              passed = total - failures - errors - skipped
+
+              lines += [
+                  "| Total | Passou | Falhou | Erro | Ignorado | Duração |",
+                  "|---|---|---|---|---|---|",
+                  f"| {total} | {passed} | {failures} | {errors} | {skipped} | {duration:.2f}s |",
+              ]
+
+              broken = [
+                  f"- `{case.get('classname', '')}::{case.get('name', '')}`"
+                  for case in root.iter("testcase")
+                  if case.find("failure") is not None or case.find("error") is not None
+              ]
+              if broken:
+                  lines += ["", "### Testes com falha/erro", "", *broken[:50]]
+                  if len(broken) > 50:
+                      lines.append(f"- ... e mais {len(broken) - 50}")
+
+          lines += ["", "Detalhes no artefato de relatórios deste job."]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write("\n".join(lines) + "\n")
+          PY
+
+      # Antes do gate de cobertura e com `!cancelled()`: o artefato sobe mesmo
+      # quando os testes ou o gate reprovam, que é quando ele mais importa.
+      - name: Upload test reports artifact
+        if: ${{ !cancelled() && steps.pytest.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pytest-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORTS_DIR }}/pytest/
+          retention-days: ${{ env.REPORTS_RETENTION_DAYS }}
+          if-no-files-found: warn
+
+      - name: Coverage baseline gate (tolerance 0.1%)
+        id: coverage
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+
+          tolerance = 0.1
+          minimum_coverage = float(os.environ["COVERAGE_MINIMUM"])
+
+          coverage_xml = os.path.join(os.environ["REPORTS_DIR"], "pytest", "coverage.xml")
+          current = float(ET.parse(coverage_xml).getroot().attrib["line-rate"]) * 100.0
+          with open(".github/coverage-baseline.json", encoding="utf-8") as f:
+              baseline = float(json.load(f)["total"])
+          delta = current - baseline
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"coverage={current:.2f}\n")
+              out.write(f"baseline={baseline:.2f}\n")
+              out.write(f"delta={delta:.2f}\n")
+              out.write(f"minimum={minimum_coverage:.2f}\n")
+
+          print(f"Current: {current:.2f}% | Baseline: {baseline:.2f}% | Minimum: {minimum_coverage:.2f}% | Delta: {delta:.2f} pp")
+
+          if current < minimum_coverage:
+              raise SystemExit(f"Coverage {current:.2f}% is below the minimum of {minimum_coverage:.1f}%.")
+          if delta < -tolerance:
+              raise SystemExit(f"Coverage dropped {-delta:.2f} pp, exceeding the {tolerance:.1f} pp tolerance.")
+          PY
+
+  build:
+    name: Build + Image Scan + Smoke HTTP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    needs:
+      - lint
+      - security-scan
+      - test
+    env:
+      IMAGE: ${{ github.event.repository.name }}:pr-${{ github.sha }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg lsb-release
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+            sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/trivy.gpg
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" | \
+            sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+      - name: Build image (local only)
+        run: docker buildx build --load -t "$IMAGE" .
+
+      - name: Run Trivy image scan (SARIF)
+        run: |
+          trivy image --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL \
+            --format sarif --output trivy-image.sarif "$IMAGE"
+
+      - name: Upload Trivy image SARIF
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      # Smoke contra a imagem real: garante que o artefato que vai para o
+      # cluster sobe e fala HTTP/MCP, e não só que ele compila.
+      - name: Install Hurl
+        run: |
+          curl -fsSL -o /tmp/hurl.deb \
+            "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_VERSION}/hurl_${HURL_VERSION}_amd64.deb"
+          sudo apt-get install -y /tmp/hurl.deb
+          hurl --version
+
+      - name: Start container under test
+        # Mesma configuração do cluster (MCP_STATELESS_HTTP=true).
+        run: docker run -d --name mcp-smoke -p 8080:8080 -e MCP_STATELESS_HTTP=true "$IMAGE"
+
+      - name: Wait for container to serve /health
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              echo "Container respondendo apos ${i} tentativa(s)."
+              exit 0
+            fi
+            if [ -z "$(docker ps -q -f name=mcp-smoke)" ]; then
+              echo "Container morreu antes de atender:"
+              docker logs mcp-smoke
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "Container nao atendeu /health dentro do tempo limite."
+          docker logs mcp-smoke
+          exit 1
+
+      - name: Run Hurl smoke suite
+        id: hurl
+        # `--test` é obrigatório: sem ele o Hurl sai com 0 mesmo com assert falhando.
+        run: |
+          mkdir -p "${REPORTS_DIR}/hurl"
+          hurl --test \
+            --variable base_url=http://127.0.0.1:8080 \
+            --report-junit "${REPORTS_DIR}/hurl/junit.xml" \
+            --report-html "${REPORTS_DIR}/hurl/html" \
+            tests/hurl/smoke.hurl
+
+      - name: Upload Hurl reports artifact
+        if: ${{ !cancelled() && steps.hurl.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hurl-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORTS_DIR }}/hurl/
+          retention-days: ${{ env.REPORTS_RETENTION_DAYS }}
+          if-no-files-found: warn
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs mcp-smoke || true
+
+      - name: Stop container under test
+        if: always()
+        run: docker rm -f mcp-smoke || true
+
+  pr-summary:
+    name: PR Summary Comment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: always() && github.event_name == 'pull_request'
+    needs:
+      - lint
+      - security-scan
+      - test
+      - build
+
+    steps:
+      - name: Create or update PR summary comment
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        # Valores passam por `env`, não por interpolação `${{ }}` dentro do
+        # corpo do script: `toJSON` de uma string embute aspas literais, então
+        # `Number('"80.04"')` dava NaN e o status saía sempre "Unknown". Ler de
+        # `process.env` também elimina a superfície de injeção no script.
+        env:
+          COVERAGE_CURRENT: ${{ needs.test.outputs.coverage }}
+          COVERAGE_BASELINE: ${{ needs.test.outputs.baseline }}
+          COVERAGE_DELTA: ${{ needs.test.outputs.delta }}
+          COVERAGE_MINIMUM: ${{ needs.test.outputs.minimum }}
+          RESULT_LINT: ${{ needs.lint.result }}
+          RESULT_SECURITY: ${{ needs['security-scan'].result }}
+          RESULT_TEST: ${{ needs.test.result }}
+          RESULT_BUILD: ${{ needs.build.result }}
+        with:
+          script: |
+            const formatStatus = (result) => {
+              if (result === "success") return "Passed";
+              if (result === "failure") return "Failed";
+              if (result === "cancelled") return "Cancelled";
+              if (result === "skipped") return "Skipped";
+              return result || "Unknown";
+            };
+
+            const coverageCurrent = process.env.COVERAGE_CURRENT || "";
+            const coverageBaseline = process.env.COVERAGE_BASELINE || "";
+            const coverageDelta = process.env.COVERAGE_DELTA || "";
+            const coverageMinimum = process.env.COVERAGE_MINIMUM || "";
+
+            const formatCoverageDelta = (delta) => {
+              const numeric = Number(delta);
+              if (Number.isNaN(numeric)) return delta;
+              const signal = numeric >= 0 ? "+" : "";
+              return `${signal}${numeric.toFixed(2)}`;
+            };
+
+            const coverageStatus = (current, baseline, minimum) => {
+              const currentNumber = Number(current);
+              const baselineNumber = Number(baseline);
+              const minimumNumber = Number(minimum);
+              if ([currentNumber, baselineNumber, minimumNumber].some(Number.isNaN)) {
+                return "Unknown";
+              }
+              if (currentNumber < minimumNumber) return "Failed";
+              if (currentNumber + 0.1 < baselineNumber) return "Failed";
+              return "Passed";
+            };
+
+            const hasCoverage = [
+              coverageCurrent,
+              coverageBaseline,
+              coverageDelta,
+              coverageMinimum,
+            ].every((v) => v !== "" && v !== "null" && !Number.isNaN(Number(v)));
+
+            const coverageBlock = hasCoverage
+              ? [
+                  "### 📊 Coverage",
+                  `- Current: \`${coverageCurrent}%\``,
+                  `- Baseline: \`${coverageBaseline}%\``,
+                  `- Minimum: \`${coverageMinimum}%\``,
+                  `- Delta: \`${formatCoverageDelta(coverageDelta)} pp\``,
+                  `- Status: **${coverageStatus(coverageCurrent, coverageBaseline, coverageMinimum)}**`,
+                ].join("\n")
+              : [
+                  "### 📊 Coverage",
+                  "- Coverage data was not produced for this run.",
+                ].join("\n");
+
+            const results = {
+              lint: process.env.RESULT_LINT,
+              security: process.env.RESULT_SECURITY,
+              test: process.env.RESULT_TEST,
+              build: process.env.RESULT_BUILD,
+            };
+
+            const allPassed = Object.values(results).every((r) => r === "success");
+
+            const marker = "<!-- pr-quality-gate-summary -->";
+            const body = `${marker}
+            ## 🚦 PR Quality Gate Summary
+
+            | Check | Result |
+            |---|---|
+            | Lint | ${formatStatus(results.lint)} |
+            | Security Scan | ${formatStatus(results.security)} |
+            | Tests + Coverage | ${formatStatus(results.test)} |
+            | Build + Scan + Smoke | ${formatStatus(results.build)} |
+
+            ${coverageBlock}
+
+            ---
+
+            ${allPassed
+              ? "### ✅ All quality checks passed"
+              : "### ❌ Quality gate failed"}
+            `;
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100
+            });
+
+            const previous = comments.find(
+              (c) => c.user.type === "Bot" && c.body && c.body.includes(marker)
+            );
+
+            if (previous) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: previous.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }

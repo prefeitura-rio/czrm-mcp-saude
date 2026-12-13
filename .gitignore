@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CI
+pytest.xml
+hurl-report/
+reports/
+
+# Referência interna: não versionar
+docs/

@@ -1,0 +1,42 @@
+[project]
+name = "czrm-mcp-saude"
+version = "0.1.0"
+description = "Servidor MCP de saúde (hello world com FastMCP)"
+authors = [
+    { name = "Mauro", email = "jmaurodev@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastmcp>=4.2.9",
+    "starlette>=1.10.0",
+]
+
+[project.scripts]
+czrm-mcp-saude = "czrm_mcp_saude:main"
+
+[build-system]
+requires = ["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src"]
+branch = true
+
+[tool.ruff]
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
