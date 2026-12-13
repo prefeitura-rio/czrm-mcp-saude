@@ -115,7 +115,10 @@ while true; do
     exit 0
   fi
 
-  git -C "$WORKTREE" commit --quiet -m "$COMMIT_MESSAGE"
+  # `[skip ci]`: o push sai com a deploy key e, sem isto, dispararia outro
+  # deploy-staging, que cancela o deploy em andamento (mesmo grupo de
+  # concurrency).
+  git -C "$WORKTREE" commit --quiet -m "$COMMIT_MESSAGE [skip ci]"
   if git -C "$WORKTREE" push "$REMOTE" "HEAD:refs/heads/${BRANCH}"; then
     echo "Publicado: $(git -C "$WORKTREE" rev-parse --short HEAD) ${COMMIT_MESSAGE}"
     exit 0
