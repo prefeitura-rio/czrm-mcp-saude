@@ -57,7 +57,7 @@ spec:
         - name: czrm-mcp-saude
           image: ghcr.io/prefeitura-rio/czrm-mcp-saude:latest-release  # Updated by release workflow
           ports:
-            - containerPort: 80
+            - containerPort: 8080
           # Variáveis do Infisical (k8s/prod/infisical.yaml). Sem `optional`: se o
           # operador não conseguir criar o Secret, o pod não sobe em vez de subir
           # sem configuração. Valor novo no Infisical só chega ao pod num restart
@@ -83,7 +83,7 @@ spec:
           startupProbe:
             httpGet:
               path: /health
-              port: 80
+              port: 8080
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 30
@@ -92,14 +92,14 @@ spec:
           livenessProbe:
             httpGet:
               path: /health
-              port: 80
+              port: 8080
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /health/ready
-              port: 80
+              port: 8080
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
@@ -156,7 +156,7 @@ spec:
   ports:
     - protocol: TCP
       port: 80
-      targetPort: 80
+      targetPort: 8080
   type: ClusterIP
 
 ---
@@ -170,7 +170,7 @@ spec:
   ports:
     - protocol: TCP
       port: 80
-      targetPort: 80
+      targetPort: 8080
   type: ClusterIP
 
 ---

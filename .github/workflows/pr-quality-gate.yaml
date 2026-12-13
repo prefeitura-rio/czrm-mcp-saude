@@ -269,7 +269,7 @@ jobs:
 
       - name: Start container under test
         # Mesma configuração do cluster (MCP_STATELESS_HTTP=true).
-        run: docker run -d --name mcp-smoke -p 8080:80 -e MCP_STATELESS_HTTP=true "$IMAGE"
+        run: docker run -d --name mcp-smoke -p 8080:8080 -e MCP_STATELESS_HTTP=true "$IMAGE"
 
       - name: Wait for container to serve /health
         run: |

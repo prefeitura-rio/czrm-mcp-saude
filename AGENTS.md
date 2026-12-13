@@ -9,7 +9,7 @@ uv run --frozen pytest --cov --cov-report=term-missing
 
 # smoke da imagem (como no job build do pr-quality-gate)
 docker build -t czrm-mcp-saude:local .
-docker run -d --name mcp-smoke -p 8080:80 -e MCP_STATELESS_HTTP=true czrm-mcp-saude:local
+docker run -d --name mcp-smoke -p 8080:8080 -e MCP_STATELESS_HTTP=true czrm-mcp-saude:local
 hurl --test --variable base_url=http://127.0.0.1:8080 tests/hurl/smoke.hurl
 docker rm -f mcp-smoke
 ```

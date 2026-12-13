@@ -32,17 +32,29 @@ RUN apt-get update \
     && apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/*
 
+# O runtime não instala nada: sem pip, somem também as CVEs das dependências
+# que ele embute (ex.: setuptools, CVE-2025-47273).
+RUN rm -rf /usr/local/lib/python3.14/site-packages/pip \
+        /usr/local/lib/python3.14/site-packages/pip-*.dist-info \
+        /usr/local/bin/pip*
+
+# Usuário sem privilégio, com UID fixo para o `runAsNonRoot` do cluster.
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin app
+
 WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
 
 # Falha o build, e não o boot do pod, se o venv não sobreviveu à cópia.
 RUN /app/.venv/bin/python -c "import fastmcp, czrm_mcp_saude; print('venv OK')"
 
+# Porta alta: o processo não é root e não pode depender de bind abaixo de 1024.
 ENV MCP_TRANSPORT=http \
-    MCP_PORT=80 \
+    MCP_PORT=8080 \
     PYTHONUNBUFFERED=1
 
-EXPOSE 80
+EXPOSE 8080
+
+USER 10001
 
 # O binário do venv, sem `uv run`: o runtime não tem uv, e o `uv run` poderia
 # recriar o ambiente.
